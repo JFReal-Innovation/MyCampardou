@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Secrets & config locale
+.env
+.env.*
+!.env.example
+*service-account*.json
+*credentials*.json
+*.pem
+*.key
+
+# Logs & OS
+*.log
+logs/
+.DS_Store
+Thumbs.db
+
+# Node / Frontend (futur portail React/Vite)
+node_modules/
+dist/
+dist-ssr/
