@@ -97,7 +97,7 @@ def load_config() -> dict[str, Any]:
     load_dotenv()
     required = [
         "SUPABASE_URL",
-        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_SERVICE_KEY",
         "GOOGLE_SERVICE_ACCOUNT_FILE",
         "GFA_DRIVE_FACTURES_FOLDER_ID",
         "GFA_GSHEET_ID",
@@ -113,7 +113,7 @@ def load_config() -> dict[str, Any]:
 
     return {
         "supabase_url": os.environ["SUPABASE_URL"],
-        "supabase_key": os.environ["SUPABASE_SERVICE_ROLE_KEY"],
+        "supabase_key": os.environ["SUPABASE_SERVICE_KEY"],
         "tenant_slug": os.getenv("TENANT_SLUG", "gfa-campardou"),
         "gcp_sa_file": os.environ["GOOGLE_SERVICE_ACCOUNT_FILE"],
         "drive_folder_id": os.environ["GFA_DRIVE_FACTURES_FOLDER_ID"],
