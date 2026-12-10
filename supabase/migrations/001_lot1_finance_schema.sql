@@ -154,23 +154,44 @@ CROSS JOIN (
 WHERE t.slug = 'gfa-campardou'
 ON CONFLICT (tenant_id, name) DO NOTHING;
 
--- DECLARATION DU WORKFLOW DANS JRL-COCKPIT (si la table workflows existe)
+-- DECLARATION DU WORKFLOW DANS LE RUNNER / COCKPIT (sans Windmill, schéma ARCH-SYS-2026-01)
 DO $$
 BEGIN
     IF to_regclass('public.workflows') IS NOT NULL THEN
-        INSERT INTO public.workflows (slug, name, description, windmill_path, is_active)
-        VALUES (
-            'mycampardou-compta-ingest',
-            'MyCampardou — Ingestion Factures Drive',
-            'Outil 1 (Lot 1) : Scan Drive Factures, extraction IA hybride (Ollama / Gemini Flash), insertion GSheet & Supabase RLS.',
-            'worker/tasks/mycampardou_compta_ingest.py',
-            true
-        )
-        ON CONFLICT (slug) DO UPDATE
-        SET
-            name = EXCLUDED.name,
-            description = EXCLUDED.description,
-            windmill_path = EXCLUDED.windmill_path,
-            is_active = true;
+        IF EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'workflows'
+              AND column_name = 'script_path'
+        ) THEN
+            INSERT INTO public.workflows (slug, name, description, script_path, is_active)
+            VALUES (
+                'mycampardou-compta-ingest',
+                'MyCampardou — Ingestion Factures Drive',
+                'Outil 1 (Lot 1) : Scan Drive Factures, extraction IA hybride (Ollama / Gemini Flash), insertion GSheet & Supabase RLS.',
+                'worker/tasks/mycampardou_compta_ingest.py',
+                true
+            )
+            ON CONFLICT (slug) DO UPDATE
+            SET
+                name = EXCLUDED.name,
+                description = EXCLUDED.description,
+                script_path = EXCLUDED.script_path,
+                is_active = true;
+        ELSE
+            INSERT INTO public.workflows (slug, name, description, is_active)
+            VALUES (
+                'mycampardou-compta-ingest',
+                'MyCampardou — Ingestion Factures Drive',
+                'Outil 1 (Lot 1) : Scan Drive Factures, extraction IA hybride (Ollama / Gemini Flash), insertion GSheet & Supabase RLS.',
+                true
+            )
+            ON CONFLICT (slug) DO UPDATE
+            SET
+                name = EXCLUDED.name,
+                description = EXCLUDED.description,
+                is_active = true;
+        END IF;
     END IF;
 END $$;
