@@ -136,6 +136,7 @@ def load_config() -> dict[str, Any]:
         "tenant_slug": os.getenv("TENANT_SLUG", "gfa-campardou"),
         "gcp_sa_file": os.environ["GOOGLE_SERVICE_ACCOUNT_FILE"],
         "drive_folder_id": os.environ["GFA_DRIVE_FACTURES_FOLDER_ID"],
+        "drive_a_traiter_folder_id": os.getenv("GFA_DRIVE_A_TRAITER_FOLDER_ID", "").strip(),
         "gsheet_id": os.environ["GFA_GSHEET_ID"],
         "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         "ollama_text_model": os.getenv("OLLAMA_TEXT_MODEL", "qwen2.5:7b"),
@@ -148,13 +149,84 @@ def load_config() -> dict[str, Any]:
 
 def build_google_clients(sa_file: str) -> tuple[Any, gspread.Client]:
     scopes = [
-        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/drive",
         "https://www.googleapis.com/auth/spreadsheets",
     ]
     creds = Credentials.from_service_account_file(sa_file, scopes=scopes)
     drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
     gs_client = gspread.authorize(creds)
     return drive_service, gs_client
+
+
+def find_subfolder(drive_service: Any, parent_id: str, candidate_names: list[str]) -> str | None:
+    query = (
+        f"'{parent_id}' in parents and trashed=false "
+        "and mimeType='application/vnd.google-apps.folder'"
+    )
+    resp = drive_service.files().list(q=query, fields="files(id, name)").execute()
+    lowered = {c.lower() for c in candidate_names}
+    for folder in resp.get("files", []):
+        if folder.get("name", "").strip().lower() in lowered:
+            return folder["id"]
+    return None
+
+
+def get_or_create_subfolder(drive_service: Any, parent_id: str, folder_name: str) -> str:
+    existing = find_subfolder(drive_service, parent_id, [folder_name])
+    if existing:
+        return existing
+    created = (
+        drive_service.files()
+        .create(
+            body={
+                "name": folder_name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent_id],
+            },
+            fields="id",
+        )
+        .execute()
+    )
+    return created["id"]
+
+
+def _sanitize_filename_part(value: str, max_len: int) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\-]+', " ", value).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return (cleaned[:max_len].strip() or "Document")
+
+
+def normalize_invoice_filename(original_name: str, doc_date: str, tiers: str, libelle: str) -> str:
+    stem = Path(original_name).stem
+    ext = Path(original_name).suffix.lower() or ".pdf"
+    if re.fullmatch(r"\d{8}-[^-]+-.+", stem):
+        return original_name
+    date_part = re.sub(r"[^0-9]", "", doc_date)[:8]
+    if len(date_part) != 8:
+        date_part = date.today().strftime("%Y%m%d")
+    tiers_clean = _sanitize_filename_part(tiers, 30)
+    libelle_clean = _sanitize_filename_part(libelle, 50)
+    return f"{date_part}-{tiers_clean}-{libelle_clean}{ext}"
+
+
+def move_and_rename_drive_file(
+    drive_service: Any,
+    file_id: str,
+    source_parent_id: str,
+    target_parent_id: str,
+    new_name: str,
+    current_name: str,
+) -> None:
+    body: dict[str, Any] = {}
+    if new_name != current_name:
+        body["name"] = new_name
+    drive_service.files().update(
+        fileId=file_id,
+        addParents=target_parent_id,
+        removeParents=source_parent_id,
+        body=body,
+        fields="id, name, parents",
+    ).execute()
 
 
 def get_tenant_id(supabase: Client, tenant_slug: str) -> str:
@@ -606,9 +678,51 @@ def run_ingest(
             )
         ]
 
-        drive_files = list_drive_invoices(drive_service, cfg["drive_folder_id"])
+        inbox_folder_id = cfg["drive_a_traiter_folder_id"] or find_subfolder(
+            drive_service,
+            cfg["drive_folder_id"],
+            ["_A Traiter", "_A traiter"],
+        )
+        if not inbox_folder_id:
+            raise RuntimeError(
+                "Sous-dossier '_A Traiter' introuvable et GFA_DRIVE_A_TRAITER_FOLDER_ID non défini."
+            )
+
+        drive_files = list_drive_invoices(drive_service, inbox_folder_id)
         pending_files = [f for f in drive_files if f["id"] not in existing_drive_ids]
-        logger.info("%d fichier(s) Drive trouvé(s), %d nouveau(x) à ingérer.", len(drive_files), len(pending_files))
+        already_ingested_files = [f for f in drive_files if f["id"] in existing_drive_ids]
+        logger.info(
+            "%d fichier(s) dans '_A Traiter' (%d nouveau(x), %d déjà ingéré(s)).",
+            len(drive_files),
+            len(pending_files),
+            len(already_ingested_files),
+        )
+
+        moved_existing: list[dict[str, str]] = []
+        for file_meta in already_ingested_files:
+            sb_doc = (
+                supabase.table("finance_documents")
+                .select("doc_date, drive_file_name")
+                .eq("tenant_id", tenant_id)
+                .eq("drive_file_id", file_meta["id"])
+                .limit(1)
+                .execute()
+                .data
+            )
+            doc_date = (sb_doc[0].get("doc_date") if sb_doc else None) or date.today().isoformat()
+            fy_name = f"FY{doc_date[2:4]}"
+            final_name = (sb_doc[0].get("drive_file_name") if sb_doc else None) or file_meta["name"]
+            if not dry_run:
+                fy_folder_id = get_or_create_subfolder(drive_service, cfg["drive_folder_id"], fy_name)
+                move_and_rename_drive_file(
+                    drive_service,
+                    file_meta["id"],
+                    inbox_folder_id,
+                    fy_folder_id,
+                    final_name,
+                    file_meta["name"],
+                )
+            moved_existing.append({"file": final_name, "target_folder": fy_name})
 
         processed: list[dict[str, Any]] = []
         anomalies_report: list[dict[str, Any]] = []
@@ -617,6 +731,13 @@ def run_ingest(
             file_bytes = download_drive_file(drive_service, file_meta["id"])
             inv = analyze_invoice(cfg, file_meta, file_bytes, categories)
             year = inv.doc_date[:4]
+            fy_name = f"FY{inv.doc_date[2:4]}"
+            final_name = normalize_invoice_filename(
+                file_meta["name"],
+                inv.doc_date,
+                inv.tiers,
+                inv.libelle,
+            )
             id_piece = compute_next_id_piece(year, journal_rows, existing_sb_ids)
             existing_sb_ids.append(id_piece)
             drive_url = file_meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_meta['id']}/view"
@@ -629,7 +750,7 @@ def run_ingest(
                     {
                         "tenant_id": tenant_id,
                         "drive_file_id": file_meta["id"],
-                        "drive_file_name": file_meta["name"],
+                        "drive_file_name": final_name,
                         "drive_url": drive_url,
                         "id_piece": id_piece,
                         "doc_date": inv.doc_date,
@@ -647,10 +768,21 @@ def run_ingest(
                         "gsheet_row_index": row_idx,
                     }
                 ).execute()
+                fy_folder_id = get_or_create_subfolder(drive_service, cfg["drive_folder_id"], fy_name)
+                move_and_rename_drive_file(
+                    drive_service,
+                    file_meta["id"],
+                    inbox_folder_id,
+                    fy_folder_id,
+                    final_name,
+                    file_meta["name"],
+                )
 
             item_summary = {
                 "id_piece": id_piece,
-                "file": file_meta["name"],
+                "original_file": file_meta["name"],
+                "file": final_name,
+                "target_folder": fy_name,
                 "doc_date": inv.doc_date,
                 "tiers": inv.tiers,
                 "montant_ttc": inv.montant_ttc,
@@ -666,10 +798,11 @@ def run_ingest(
         summary = {
             "dry_run": dry_run,
             "total_drive_files": len(drive_files),
-            "already_ingested_count": len(drive_files) - len(pending_files),
+            "already_ingested_count": len(already_ingested_files),
             "ingested_count": len(processed),
             "anomalies_count": len(anomalies_report),
             "drive_files": [f["name"] for f in drive_files],
+            "moved_existing": moved_existing,
             "processed": processed,
         }
         update_job_run(supabase, job_run_id, "success", output_result=summary)
