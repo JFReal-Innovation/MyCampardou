@@ -18,12 +18,13 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 import gspread
 import httpx
 from dotenv import load_dotenv
@@ -46,22 +47,35 @@ SUPPORTED_MIME_TYPES = {
 }
 
 DEFAULT_CATEGORIES = [
-    "Fermages & Redevances (Recettes)",
-    "Taxes foncières & Publicité foncière",
-    "Assurances",
-    "Honoraires (Notaire, Expert-comptable, Avocat)",
-    "Frais bancaires & Financiers",
-    "Entretien & Réparations courantes",
-    "Eau, Énergie & Réseaux",
-    "Fournitures & Petit équipement",
-    "Prestations de services & Études",
-    "Frais administratifs & Postaux",
-    "Immobilisations foncières & Bâti (CAPEX)",
-    "Aménagements & Infrastructures (CAPEX)",
-    "Matériel & Outillage (CAPEX)",
-    "Apports & Mouvements CCA",
-    "Divers / Autres",
+    "Impôts fonciers et taxes assimilées",
+    "Primes d'assurance (propriétaire non exploitant / RC)",
+    "Honoraires et frais de gestion administrative",
+    "Frais d'actes et honoraires sur opérations en capital",
+    "Entretien et réparations courantes (foncier et bâti)",
+    "Services bancaires et frais de tenue de compte",
+    "Frais de mission et déplacements de la gérance",
+    "Immobilisations corporelles — Terrains nus et foncier",
+    "Immobilisations corporelles — Aménagements et plantations pérennes",
+    "Immobilisations corporelles — Ouvrages hydrauliques et réseaux",
+    "Travaux d'amélioration sur propriétés bâties existantes",
+    "Immobilisations corporelles — Constructions et agrandissements",
+    "Fermages et loyers de terres agricoles",
+    "Loyers de propriétés bâties et annexes",
+    "Redevances d'occupation, servitudes et droits assimilés",
+    "Subventions d'exploitation et aides environnementales",
+    "Subventions d'investissement et d'équipement",
+    "Produits financiers de placements de trésorerie",
 ]
+
+ACCOUNT_NAME_TO_CODE = {
+    "CIC - Compte Courant GFA": "CPT-CIC",
+    "Spiko - Compte Rémunéré GFA": "CPT-SPIKO",
+    "SPIKO - Compte Trésorerie Rémunéré": "CPT-SPIKO",
+    "CCA - Jean-Frédéric": "CCA-JFR",
+    "CCA - Jean-Pierre": "CCA-JPR",
+    "CCA - Jacques": "CCA-JAC",
+    "CCA - Maurice": "CCA-MAU",
+}
 
 DEFAULT_CCA_RULES = {
     "amex": "CCA - Jean-Frédéric",
@@ -94,7 +108,12 @@ class ExtractedInvoice:
 
 
 def load_config() -> dict[str, Any]:
-    load_dotenv()
+    repo_root = Path(__file__).resolve().parents[2]
+    env_path = repo_root / ".env"
+    if env_path.exists():
+        load_dotenv(dotenv_path=env_path)
+    else:
+        load_dotenv()
     required = [
         "SUPABASE_URL",
         "SUPABASE_SERVICE_KEY",
@@ -233,9 +252,9 @@ def load_categories_from_gsheet(spreadsheet: gspread.Spreadsheet) -> list[str]:
         values = ws.get_all_values()
         cats: list[str] = []
         for row in values:
-            for cell in row:
-                val = cell.strip()
-                if val in DEFAULT_CATEGORIES and val not in cats:
+            if len(row) >= 2 and row[0].strip().startswith("CAT-"):
+                val = row[1].strip()
+                if val and val not in cats:
                     cats.append(val)
         return cats if len(cats) >= 5 else DEFAULT_CATEGORIES
     except Exception as exc:
@@ -291,7 +310,7 @@ def call_ollama(
     }
     if images:
         payload["images"] = [base64.b64encode(img).decode("ascii") for img in images]
-    with httpx.Client(timeout=90.0) as client:
+    with httpx.Client(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
         resp = client.post(f"{cfg['ollama_base_url']}/api/generate", json=payload)
         resp.raise_for_status()
         data = resp.json()
@@ -323,10 +342,29 @@ def call_gemini(
         "contents": [{"parts": parts}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }
-    with httpx.Client(timeout=90.0) as client:
-        resp = client.post(url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    last_exc: Exception | None = None
+    with httpx.Client(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
+        for attempt in range(3):
+            try:
+                resp = client.post(url, json=payload)
+                if resp.status_code in (429, 503) and attempt < 2:
+                    logger.warning("Gemini HTTP %s, nouvelle tentative (%d/3)...", resp.status_code, attempt + 2)
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                if attempt < 2:
+                    logger.warning("Gemini timeout, nouvelle tentative (%d/3)...", attempt + 2)
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise
+        else:
+            if last_exc:
+                raise last_exc
+            raise RuntimeError("Échec Gemini après 3 tentatives.")
     text = data["candidates"][0]["content"]["parts"][0]["text"]
     return parse_json_response(text), f"gemini:{cfg['gemini_model']}"
 
@@ -429,13 +467,26 @@ def insert_into_journal_gsheet(
     all_values = ws.get_all_values()
     if not all_values:
         raise RuntimeError(f"Onglet {SHEET_JOURNAL} vide.")
-    headers = [h.strip() for h in all_values[0]]
+
+    header_idx: int | None = None
+    headers: list[str] = []
+    for idx, row in enumerate(all_values, start=1):
+        cleaned = [h.strip() for h in row]
+        if "ID_Piece" in cleaned and "Date_Piece" in cleaned:
+            header_idx = idx
+            headers = cleaned
+            break
+    if header_idx is None:
+        raise RuntimeError(f"Ligne d'en-tête introuvable dans {SHEET_JOURNAL}.")
 
     total_row_idx: int | None = None
-    for idx, row in enumerate(all_values, start=1):
+    for idx, row in enumerate(all_values[header_idx:], start=header_idx + 1):
         if any(cell.strip().upper() == "TOTAL" for cell in row[:3]):
             total_row_idx = idx
             break
+
+    account_code = ACCOUNT_NAME_TO_CODE.get(inv.compte_paiement, inv.compte_paiement)
+    gsheet_expense_type = "Immobilisation (CAPEX)" if inv.type_depense == "CAPEX" else inv.type_depense
 
     row_by_col = {
         "ID_Piece": id_piece,
@@ -446,22 +497,53 @@ def insert_into_journal_gsheet(
         "Libelle": inv.libelle,
         "Categorie": inv.categorie,
         "Catégorie": inv.categorie,
-        "Type_Depense": inv.type_depense,
+        "Type_Depense": gsheet_expense_type,
         "Montant_TTC": inv.montant_ttc,
+        "Paye_Par_Ou_Encaisse_Sur": account_code,
         "Compte_Paiement": inv.compte_paiement,
         "Statut_Validation": "À valider (IA)",
         "Lien_Justificatif_Drive": drive_url,
     }
 
-    # Laisser vides les colonnes calculées par formule (Exercice, Alerte_Seuil, Statut_Pointage)
-    new_row = [row_by_col.get(h, "") for h in headers]
+    # Laisser None sur les colonnes calculées par ARRAYFORMULA (Exercice, Alerte_Seuil, Statut_Pointage)
+    new_row = [row_by_col.get(h, None) for h in headers]
 
     if total_row_idx is not None:
-        ws.insert_row(new_row, index=total_row_idx, value_input_option="USER_ENTERED")
+        ws.insert_row(["" if v is None else v for v in new_row], index=total_row_idx, value_input_option="USER_ENTERED")
         return total_row_idx
 
-    ws.append_row(new_row, value_input_option="USER_ENTERED")
-    return len(all_values) + 1
+    last_non_empty = header_idx
+    for idx, row in enumerate(all_values[header_idx:], start=header_idx + 1):
+        if any(cell.strip() for cell in row):
+            last_non_empty = idx
+    target_row = last_non_empty + 1
+    if target_row > ws.row_count:
+        ws.add_rows(target_row - ws.row_count)
+    ws.update(range_name=f"A{target_row}", values=[new_row], value_input_option="USER_ENTERED")
+    return target_row
+
+
+def ensure_job_run(supabase: Client, job_run_id: str | None, dry_run: bool) -> str | None:
+    if job_run_id or dry_run:
+        return job_run_id
+    try:
+        res = (
+            supabase.table("job_runs")
+            .insert(
+                {
+                    "workflow_slug": "mycampardou-compta-ingest",
+                    "status": "running",
+                    "input_payload": {"source": "cli-runner"},
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            .execute()
+        )
+        if res.data:
+            return res.data[0]["id"]
+    except Exception as exc:
+        logger.warning("Impossible de créer l'entrée job_runs : %s", exc)
+    return None
 
 
 def update_job_run(
@@ -486,10 +568,20 @@ def update_job_run(
     supabase.table("job_runs").update(payload).eq("id", job_run_id).execute()
 
 
-def run_ingest(dry_run: bool = False, job_run_id: str | None = None) -> dict[str, Any]:
+def run_ingest(
+    dry_run: bool = False,
+    job_run_id: str | None = None,
+    record_job_run: bool = True,
+) -> dict[str, Any]:
     cfg = load_config()
     supabase = create_client(cfg["supabase_url"], cfg["supabase_key"])
-    update_job_run(supabase, job_run_id, "running")
+    if record_job_run:
+        if job_run_id:
+            update_job_run(supabase, job_run_id, "running")
+        else:
+            job_run_id = ensure_job_run(supabase, job_run_id, dry_run)
+    else:
+        job_run_id = None
 
     try:
         tenant_id = get_tenant_id(supabase, cfg["tenant_slug"])
@@ -586,13 +678,29 @@ def run_ingest(dry_run: bool = False, job_run_id: str | None = None) -> dict[str
         raise
 
 
+def run(
+    payload: dict[str, Any] | None = None,
+    tenant_id: str | None = None,
+    on_progress: Any = None,
+) -> dict[str, Any]:
+    """Point d'entrée compatible JRL-Worker."""
+    data = payload or {}
+    dry_run = bool(data.get("dry_run", False))
+    return run_ingest(dry_run=dry_run, job_run_id=None, record_job_run=False)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ingestion automatisée des factures MyCampardou")
     parser.add_argument("--dry-run", action="store_true", help="Analyse sans écriture GSheet/Supabase")
     parser.add_argument("--job-run-id", default=None, help="UUID job_runs Supabase à mettre à jour")
+    parser.add_argument("--no-job-run", action="store_true", help="Ne pas créer/mettre à jour job_runs")
     args = parser.parse_args()
 
-    result = run_ingest(dry_run=args.dry_run, job_run_id=args.job_run_id)
+    result = run_ingest(
+        dry_run=args.dry_run,
+        job_run_id=args.job_run_id,
+        record_job_run=not args.no_job_run,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
