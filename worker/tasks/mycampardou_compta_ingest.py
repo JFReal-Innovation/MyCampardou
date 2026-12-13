@@ -666,8 +666,10 @@ def run_ingest(
         summary = {
             "dry_run": dry_run,
             "total_drive_files": len(drive_files),
+            "already_ingested_count": len(drive_files) - len(pending_files),
             "ingested_count": len(processed),
             "anomalies_count": len(anomalies_report),
+            "drive_files": [f["name"] for f in drive_files],
             "processed": processed,
         }
         update_job_run(supabase, job_run_id, "success", output_result=summary)
