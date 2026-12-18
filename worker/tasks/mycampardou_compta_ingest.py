@@ -307,14 +307,32 @@ def extract_pdf_text(pdf_bytes: bytes) -> str:
     return "\n".join(c for c in chunks if c).strip()
 
 
-def render_images_for_vision(file_bytes: bytes, mime_type: str, max_pages: int = 3) -> list[bytes]:
+def render_images_for_vision(
+    file_bytes: bytes,
+    mime_type: str,
+    max_pages: int = 3,
+    max_dim: int = 1600,
+) -> list[tuple[bytes, str]]:
     if mime_type != "application/pdf":
-        return [file_bytes]
+        filetype = "jpeg" if mime_type == "image/jpeg" else "png"
+        try:
+            doc = fitz.open(stream=file_bytes, filetype=filetype)
+            page = doc[0]
+            rect = page.rect
+            longest = max(rect.width, rect.height)
+            if longest > max_dim:
+                scale = max_dim / longest
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+                return [(pix.tobytes("jpeg", jpg_quality=85), "image/jpeg")]
+        except Exception as exc:
+            logger.warning("Redimensionnement image ignoré (%s), envoi brut.", exc)
+        return [(file_bytes, mime_type)]
+
     doc = fitz.open(stream=file_bytes, filetype="pdf")
-    images: list[bytes] = []
+    images: list[tuple[bytes, str]] = []
     for idx in range(min(len(doc), max_pages)):
         pix = doc[idx].get_pixmap(dpi=150)
-        images.append(pix.tobytes("png"))
+        images.append((pix.tobytes("png"), "image/png"))
     return images
 
 
@@ -368,10 +386,19 @@ def parse_json_response(raw: str) -> dict[str, Any]:
     return json.loads(match.group(0))
 
 
+def is_ollama_reachable(ollama_base_url: str) -> bool:
+    try:
+        with httpx.Client(timeout=httpx.Timeout(2.0, connect=2.0)) as client:
+            resp = client.get(f"{ollama_base_url}/api/tags")
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def call_ollama(
     cfg: dict[str, Any],
     prompt: str,
-    images: list[bytes] | None = None,
+    images: list[tuple[bytes, str]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     model = cfg["ollama_vision_model"] if images else cfg["ollama_text_model"]
     payload: dict[str, Any] = {
@@ -381,7 +408,7 @@ def call_ollama(
         "format": "json",
     }
     if images:
-        payload["images"] = [base64.b64encode(img).decode("ascii") for img in images]
+        payload["images"] = [base64.b64encode(img_bytes).decode("ascii") for img_bytes, _ in images]
     with httpx.Client(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
         resp = client.post(f"{cfg['ollama_base_url']}/api/generate", json=payload)
         resp.raise_for_status()
@@ -392,17 +419,17 @@ def call_ollama(
 def call_gemini(
     cfg: dict[str, Any],
     prompt: str,
-    images: list[bytes] | None = None,
+    images: list[tuple[bytes, str]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     if not cfg["gemini_api_key"]:
         raise RuntimeError("GEMINI_API_KEY absent pour le repli IA.")
     parts: list[dict[str, Any]] = [{"text": prompt}]
-    for img in images or []:
+    for img_bytes, img_mime in images or []:
         parts.append(
             {
                 "inline_data": {
-                    "mime_type": "image/png",
-                    "data": base64.b64encode(img).decode("ascii"),
+                    "mime_type": img_mime,
+                    "data": base64.b64encode(img_bytes).decode("ascii"),
                 }
             }
         )
@@ -458,6 +485,7 @@ def analyze_invoice(
     file_meta: dict[str, Any],
     file_bytes: bytes,
     categories: list[str],
+    ollama_available: bool = True,
 ) -> ExtractedInvoice:
     mime_type = file_meta["mimeType"]
     filename = file_meta["name"]
@@ -466,10 +494,13 @@ def analyze_invoice(
     images = render_images_for_vision(file_bytes, mime_type) if use_vision else None
     prompt = build_extraction_prompt(filename, categories, None if use_vision else text_content)
 
-    try:
-        parsed, provider = call_ollama(cfg, prompt, images=images)
-    except Exception as ollama_err:
-        logger.warning("Ollama indisponible/échec (%s), bascule sur Gemini Flash.", ollama_err)
+    if ollama_available:
+        try:
+            parsed, provider = call_ollama(cfg, prompt, images=images)
+        except Exception as ollama_err:
+            logger.warning("Ollama indisponible/échec (%s), bascule sur Gemini Flash.", ollama_err)
+            parsed, provider = call_gemini(cfg, prompt, images=images)
+    else:
         parsed, provider = call_gemini(cfg, prompt, images=images)
 
     anomalies: list[str] = []
@@ -726,74 +757,93 @@ def run_ingest(
 
         processed: list[dict[str, Any]] = []
         anomalies_report: list[dict[str, Any]] = []
+        errors_report: list[dict[str, str]] = []
+
+        ollama_available = is_ollama_reachable(cfg["ollama_base_url"]) if pending_files else True
+        if pending_files and not ollama_available:
+            logger.info("Ollama (%s) injoignable, utilisation directe de Gemini Flash pour ce lot.", cfg["ollama_base_url"])
 
         for file_meta in pending_files:
-            file_bytes = download_drive_file(drive_service, file_meta["id"])
-            inv = analyze_invoice(cfg, file_meta, file_bytes, categories)
-            year = inv.doc_date[:4]
-            fy_name = f"FY{inv.doc_date[2:4]}"
-            final_name = normalize_invoice_filename(
-                file_meta["name"],
-                inv.doc_date,
-                inv.tiers,
-                inv.libelle,
-            )
-            id_piece = compute_next_id_piece(year, journal_rows, existing_sb_ids)
-            existing_sb_ids.append(id_piece)
-            drive_url = file_meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_meta['id']}/view"
-
-            row_idx: int | None = None
-            if not dry_run:
-                row_idx = insert_into_journal_gsheet(journal_ws, id_piece, inv, drive_url)
-                journal_rows = journal_ws.get_all_values()
-                supabase.table("finance_documents").insert(
-                    {
-                        "tenant_id": tenant_id,
-                        "drive_file_id": file_meta["id"],
-                        "drive_file_name": final_name,
-                        "drive_url": drive_url,
-                        "id_piece": id_piece,
-                        "doc_date": inv.doc_date,
-                        "sens": inv.sens,
-                        "tiers": inv.tiers,
-                        "label": inv.libelle,
-                        "category": inv.categorie,
-                        "expense_type": inv.type_depense,
-                        "amount_ttc": inv.montant_ttc,
-                        "account_id": accounts_map.get(inv.compte_paiement),
-                        "payment_account_label": inv.compte_paiement,
-                        "validation_status": "À valider (IA)",
-                        "ai_provider": inv.ai_provider,
-                        "anomalies": inv.anomalies,
-                        "gsheet_row_index": row_idx,
-                    }
-                ).execute()
-                fy_folder_id = get_or_create_subfolder(drive_service, cfg["drive_folder_id"], fy_name)
-                move_and_rename_drive_file(
-                    drive_service,
-                    file_meta["id"],
-                    inbox_folder_id,
-                    fy_folder_id,
-                    final_name,
-                    file_meta["name"],
+            try:
+                file_bytes = download_drive_file(drive_service, file_meta["id"])
+                inv = analyze_invoice(
+                    cfg,
+                    file_meta,
+                    file_bytes,
+                    categories,
+                    ollama_available=ollama_available,
                 )
+                year = inv.doc_date[:4]
+                fy_name = f"FY{inv.doc_date[2:4]}"
+                final_name = normalize_invoice_filename(
+                    file_meta["name"],
+                    inv.doc_date,
+                    inv.tiers,
+                    inv.libelle,
+                )
+                id_piece = compute_next_id_piece(year, journal_rows, existing_sb_ids)
+                existing_sb_ids.append(id_piece)
+                drive_url = file_meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_meta['id']}/view"
 
-            item_summary = {
-                "id_piece": id_piece,
-                "original_file": file_meta["name"],
-                "file": final_name,
-                "target_folder": fy_name,
-                "doc_date": inv.doc_date,
-                "tiers": inv.tiers,
-                "montant_ttc": inv.montant_ttc,
-                "compte": inv.compte_paiement,
-                "ai_provider": inv.ai_provider,
-                "anomalies": inv.anomalies,
-                "gsheet_row_index": row_idx,
-            }
-            processed.append(item_summary)
-            if inv.anomalies:
-                anomalies_report.append(item_summary)
+                row_idx: int | None = None
+                if not dry_run:
+                    row_idx = insert_into_journal_gsheet(journal_ws, id_piece, inv, drive_url)
+                    journal_rows = journal_ws.get_all_values()
+                    supabase.table("finance_documents").insert(
+                        {
+                            "tenant_id": tenant_id,
+                            "drive_file_id": file_meta["id"],
+                            "drive_file_name": final_name,
+                            "drive_url": drive_url,
+                            "id_piece": id_piece,
+                            "doc_date": inv.doc_date,
+                            "sens": inv.sens,
+                            "tiers": inv.tiers,
+                            "label": inv.libelle,
+                            "category": inv.categorie,
+                            "expense_type": inv.type_depense,
+                            "amount_ttc": inv.montant_ttc,
+                            "account_id": accounts_map.get(inv.compte_paiement),
+                            "payment_account_label": inv.compte_paiement,
+                            "validation_status": "À valider (IA)",
+                            "ai_provider": inv.ai_provider,
+                            "anomalies": inv.anomalies,
+                            "gsheet_row_index": row_idx,
+                        }
+                    ).execute()
+                    fy_folder_id = get_or_create_subfolder(drive_service, cfg["drive_folder_id"], fy_name)
+                    move_and_rename_drive_file(
+                        drive_service,
+                        file_meta["id"],
+                        inbox_folder_id,
+                        fy_folder_id,
+                        final_name,
+                        file_meta["name"],
+                    )
+
+                item_summary = {
+                    "id_piece": id_piece,
+                    "original_file": file_meta["name"],
+                    "file": final_name,
+                    "target_folder": fy_name,
+                    "doc_date": inv.doc_date,
+                    "tiers": inv.tiers,
+                    "montant_ttc": inv.montant_ttc,
+                    "compte": inv.compte_paiement,
+                    "ai_provider": inv.ai_provider,
+                    "anomalies": inv.anomalies,
+                    "gsheet_row_index": row_idx,
+                }
+                processed.append(item_summary)
+                if inv.anomalies:
+                    anomalies_report.append(item_summary)
+            except Exception as file_err:
+                logger.exception("Erreur traitement fichier %s", file_meta.get("name"))
+                errors_report.append({"file": file_meta.get("name", file_meta["id"]), "error": str(file_err)})
+
+        if errors_report and not processed:
+            first_err = errors_report[0]
+            raise RuntimeError(f"Échec sur {len(errors_report)} fichier(s) ({first_err['file']}: {first_err['error']})")
 
         summary = {
             "dry_run": dry_run,
@@ -801,9 +851,11 @@ def run_ingest(
             "already_ingested_count": len(already_ingested_files),
             "ingested_count": len(processed),
             "anomalies_count": len(anomalies_report),
+            "errors_count": len(errors_report),
             "drive_files": [f["name"] for f in drive_files],
             "moved_existing": moved_existing,
             "processed": processed,
+            "errors": errors_report,
         }
         update_job_run(supabase, job_run_id, "success", output_result=summary)
         return summary
