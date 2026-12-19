@@ -143,6 +143,7 @@ def load_config() -> dict[str, Any]:
         "ollama_vision_model": os.getenv("OLLAMA_VISION_MODEL", "llama3.2-vision"),
         "gemini_api_key": os.getenv("GEMINI_API_KEY", "").strip(),
         "gemini_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        "gemini_fallback_model": os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip(),
         "cca_rules": cca_rules,
     }
 
@@ -386,13 +387,23 @@ def parse_json_response(raw: str) -> dict[str, Any]:
     return json.loads(match.group(0))
 
 
-def is_ollama_reachable(ollama_base_url: str) -> bool:
+def get_available_ollama_models(ollama_base_url: str) -> set[str]:
     try:
         with httpx.Client(timeout=httpx.Timeout(2.0, connect=2.0)) as client:
             resp = client.get(f"{ollama_base_url}/api/tags")
-            return resp.status_code == 200
+            if resp.status_code != 200:
+                return set()
+            data = resp.json()
+            names: set[str] = set()
+            for model in data.get("models", []):
+                name = str(model.get("name") or "").strip()
+                if name:
+                    names.add(name)
+                    if name.endswith(":latest"):
+                        names.add(name[: -len(":latest")])
+            return names
     except Exception:
-        return False
+        return set()
 
 
 def call_ollama(
@@ -416,6 +427,59 @@ def call_ollama(
     return parse_json_response(data.get("response", "")), f"ollama:{model}"
 
 
+def _call_gemini_model(
+    api_key: str,
+    model_name: str,
+    parts: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str]:
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_name}:generateContent?key={api_key}"
+    )
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }
+    last_exc: Exception | None = None
+    with httpx.Client(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
+        for attempt in range(3):
+            try:
+                resp = client.post(url, json=payload)
+                if resp.status_code in (429, 503) and attempt < 2:
+                    if resp.status_code == 429:
+                        if "exceeded your current quota" in resp.text.lower():
+                            resp.raise_for_status()
+                        retry_after = resp.headers.get("Retry-After", "").strip()
+                        delay = int(retry_after) if retry_after.isdigit() else 15 * (attempt + 1)
+                    else:
+                        delay = 2 ** (attempt + 1)
+                    logger.warning(
+                        "Gemini (%s) HTTP %s, attente %ds avant nouvelle tentative (%d/3)...",
+                        model_name,
+                        resp.status_code,
+                        delay,
+                        attempt + 2,
+                    )
+                    time.sleep(delay)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                if attempt < 2:
+                    logger.warning("Gemini (%s) timeout, nouvelle tentative (%d/3)...", model_name, attempt + 2)
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise
+        else:
+            if last_exc:
+                raise last_exc
+            raise RuntimeError(f"Échec Gemini ({model_name}) après 3 tentatives.")
+    text = data["candidates"][0]["content"]["parts"][0]["text"]
+    return parse_json_response(text), f"gemini:{model_name}"
+
+
 def call_gemini(
     cfg: dict[str, Any],
     prompt: str,
@@ -433,39 +497,15 @@ def call_gemini(
                 }
             }
         )
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{cfg['gemini_model']}:generateContent?key={cfg['gemini_api_key']}"
-    )
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-    }
-    last_exc: Exception | None = None
-    with httpx.Client(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
-        for attempt in range(3):
-            try:
-                resp = client.post(url, json=payload)
-                if resp.status_code in (429, 503) and attempt < 2:
-                    logger.warning("Gemini HTTP %s, nouvelle tentative (%d/3)...", resp.status_code, attempt + 2)
-                    time.sleep(2 ** (attempt + 1))
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                break
-            except httpx.TimeoutException as exc:
-                last_exc = exc
-                if attempt < 2:
-                    logger.warning("Gemini timeout, nouvelle tentative (%d/3)...", attempt + 2)
-                    time.sleep(2 ** (attempt + 1))
-                    continue
-                raise
-        else:
-            if last_exc:
-                raise last_exc
-            raise RuntimeError("Échec Gemini après 3 tentatives.")
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    return parse_json_response(text), f"gemini:{cfg['gemini_model']}"
+    primary = cfg["gemini_model"]
+    fallback = cfg.get("gemini_fallback_model", "")
+    try:
+        return _call_gemini_model(cfg["gemini_api_key"], primary, parts)
+    except httpx.HTTPStatusError as exc:
+        if fallback and fallback != primary and exc.response.status_code in (404, 429, 503):
+            logger.warning("Gemini %s indisponible (HTTP %s), bascule sur %s.", primary, exc.response.status_code, fallback)
+            return _call_gemini_model(cfg["gemini_api_key"], fallback, parts)
+        raise
 
 
 def resolve_payment_account(
@@ -485,7 +525,7 @@ def analyze_invoice(
     file_meta: dict[str, Any],
     file_bytes: bytes,
     categories: list[str],
-    ollama_available: bool = True,
+    ollama_models: set[str] | None = None,
 ) -> ExtractedInvoice:
     mime_type = file_meta["mimeType"]
     filename = file_meta["name"]
@@ -494,7 +534,9 @@ def analyze_invoice(
     images = render_images_for_vision(file_bytes, mime_type) if use_vision else None
     prompt = build_extraction_prompt(filename, categories, None if use_vision else text_content)
 
-    if ollama_available:
+    models = ollama_models or set()
+    target_ollama_model = cfg["ollama_vision_model"] if use_vision else cfg["ollama_text_model"]
+    if target_ollama_model in models:
         try:
             parsed, provider = call_ollama(cfg, prompt, images=images)
         except Exception as ollama_err:
@@ -759,19 +801,21 @@ def run_ingest(
         anomalies_report: list[dict[str, Any]] = []
         errors_report: list[dict[str, str]] = []
 
-        ollama_available = is_ollama_reachable(cfg["ollama_base_url"]) if pending_files else True
-        if pending_files and not ollama_available:
-            logger.info("Ollama (%s) injoignable, utilisation directe de Gemini Flash pour ce lot.", cfg["ollama_base_url"])
+        ollama_models = get_available_ollama_models(cfg["ollama_base_url"]) if pending_files else set()
+        if pending_files:
+            logger.info("Modèles Ollama disponibles : %s", sorted(ollama_models) if ollama_models else "aucun (Gemini direct)")
 
-        for file_meta in pending_files:
+        for idx, file_meta in enumerate(pending_files):
             try:
+                if idx > 0:
+                    time.sleep(2)
                 file_bytes = download_drive_file(drive_service, file_meta["id"])
                 inv = analyze_invoice(
                     cfg,
                     file_meta,
                     file_bytes,
                     categories,
-                    ollama_available=ollama_available,
+                    ollama_models=ollama_models,
                 )
                 year = inv.doc_date[:4]
                 fy_name = f"FY{inv.doc_date[2:4]}"
