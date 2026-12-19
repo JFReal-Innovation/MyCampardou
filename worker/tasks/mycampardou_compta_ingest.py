@@ -869,9 +869,11 @@ def run_ingest(
                     "id_piece": id_piece,
                     "original_file": file_meta["name"],
                     "file": final_name,
+                    "drive_url": drive_url,
                     "target_folder": fy_name,
                     "doc_date": inv.doc_date,
                     "tiers": inv.tiers,
+                    "libelle": inv.libelle,
                     "montant_ttc": inv.montant_ttc,
                     "compte": inv.compte_paiement,
                     "ai_provider": inv.ai_provider,
@@ -891,6 +893,7 @@ def run_ingest(
 
         summary = {
             "dry_run": dry_run,
+            "gsheet_url": f"https://docs.google.com/spreadsheets/d/{cfg['gsheet_id']}",
             "total_drive_files": len(drive_files),
             "already_ingested_count": len(already_ingested_files),
             "ingested_count": len(processed),
