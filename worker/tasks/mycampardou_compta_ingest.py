@@ -893,7 +893,7 @@ def run_ingest(
 
         summary = {
             "dry_run": dry_run,
-            "gsheet_url": f"https://docs.google.com/spreadsheets/d/{cfg['gsheet_id']}",
+            "gsheet_url": f"https://docs.google.com/spreadsheets/d/{cfg['gsheet_id']}/edit#gid={journal_ws.id}",
             "total_drive_files": len(drive_files),
             "already_ingested_count": len(already_ingested_files),
             "ingested_count": len(processed),
