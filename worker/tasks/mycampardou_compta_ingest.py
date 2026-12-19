@@ -536,7 +536,22 @@ def analyze_invoice(
 
     models = ollama_models or set()
     target_ollama_model = cfg["ollama_vision_model"] if use_vision else cfg["ollama_text_model"]
-    if target_ollama_model in models:
+    if use_vision:
+        # Traitement complexe (OCR / Vision) : Gemini en priorité, repli Ollama Vision si disponible
+        try:
+            parsed, provider = call_gemini(cfg, prompt, images=images)
+        except Exception as gemini_err:
+            if target_ollama_model in models:
+                logger.warning(
+                    "Gemini Vision indisponible (%s), bascule sur Ollama (%s).",
+                    gemini_err,
+                    target_ollama_model,
+                )
+                parsed, provider = call_ollama(cfg, prompt, images=images)
+            else:
+                raise
+    elif target_ollama_model in models:
+        # Traitement simple (PDF texte) : Ollama en priorité, repli Gemini si timeout/erreur
         try:
             parsed, provider = call_ollama(cfg, prompt, images=images)
         except Exception as ollama_err:
