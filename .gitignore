@@ -10,6 +10,8 @@ env/
 .env
 .env.*
 !.env.example
+!**/.env.example
+*.code-workspace
 *service-account*.json
 *credentials*.json
 *.pem
